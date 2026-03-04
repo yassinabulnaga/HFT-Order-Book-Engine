@@ -23,7 +23,7 @@ module itch_parser_tb;
     logic        pkt_eop;
 
     logic        msg_done;
-    msg_op_t     msg_op;
+    logic [2:0]  msg_op;
     logic [63:0] msg_order_id;
     logic        msg_side;
     logic [31:0] msg_quantity;
@@ -183,7 +183,7 @@ module itch_parser_tb;
                          msg_quantity, msg_price, msg_stock, msg_side);
                 case (msg_num)
                     1: begin
-                        if (msg_op       !== OP_ADD_ORDER)  begin $display("  ERR: op");    errors = errors+1; end
+                        if (msg_op       !== 3'd1)  begin $display("  ERR: op");    errors = errors+1; end
                         if (msg_valid_op !== 1'b1)          begin $display("  ERR: valid"); errors = errors+1; end
                         if (msg_order_id !== ADD_ORDER_REF) begin $display("  ERR: id");    errors = errors+1; end
                         if (msg_side     !== 1'b0)          begin $display("  ERR: side");  errors = errors+1; end
@@ -192,16 +192,16 @@ module itch_parser_tb;
                         if (msg_price    !== ADD_PRICE)      begin $display("  ERR: price"); errors = errors+1; end
                     end
                     2: begin
-                        if (msg_op       !== OP_CANCEL)     begin $display("  ERR: op");    errors = errors+1; end
+                        if (msg_op       !== 3'd3)     begin $display("  ERR: op");    errors = errors+1; end
                         if (msg_order_id !== CXL_ORDER_REF) begin $display("  ERR: id");    errors = errors+1; end
                         if (msg_quantity !== CXL_SHARES)     begin $display("  ERR: qty");   errors = errors+1; end
                     end
                     3: begin
-                        if (msg_op       !== OP_NOP)        begin $display("  ERR: op");    errors = errors+1; end
+                        if (msg_op       !== 3'd0)        begin $display("  ERR: op");    errors = errors+1; end
                         if (msg_valid_op !== 1'b0)          begin $display("  ERR: valid"); errors = errors+1; end
                     end
                     4: begin
-                        if (msg_op       !== OP_DELETE)      begin $display("  ERR: op");    errors = errors+1; end
+                        if (msg_op       !== 3'd4)      begin $display("  ERR: op");    errors = errors+1; end
                         if (msg_order_id !== DEL_ORDER_REF) begin $display("  ERR: id");    errors = errors+1; end
                     end
                 endcase

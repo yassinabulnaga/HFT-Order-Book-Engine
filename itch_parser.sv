@@ -19,6 +19,8 @@
 //   Positions are per-message-type (N varies), computed as localparams.
 //
 // No bit reversals. MSB-first wire → MSB-first internal → MSB-first output.
+// No dead cycles: field extraction happens in the same cycle as the last
+// collected byte, using a combinational shift_reg_next wire.
 //
 // ============================================================================
 
@@ -58,7 +60,6 @@ module itch_parser #(
     // ========================================================================
     localparam SR_BYTES = 40;
     localparam SR_BITS  = SR_BYTES * 8; // 320
-
     localparam MOLD_SKIP_BYTES = 18;
 
     // ========================================================================
@@ -91,11 +92,7 @@ module itch_parser #(
     // ========================================================================
     // Per-type field MSB positions
     // ========================================================================
-    // For body of N bytes, field at byte_offset B, width W:
-    //   MSB = (N-1-B)*8 + 7
-    //   slice = sr[MSB -: W*8]
-    //
-    // Common header: locate@0, tracking@2, timestamp@4, order_ref@10
+    // MSB = (N-1-byte_offset)*8 + 7
 
     // --- Add Order (N=35) ---
     localparam ADD_MSB_REF    = (N_ADD-1-10)*8 + 7;  // 199
@@ -104,34 +101,34 @@ module itch_parser #(
     localparam ADD_MSB_STOCK  = (N_ADD-1-23)*8 + 7;  // 95
     localparam ADD_MSB_PRICE  = (N_ADD-1-31)*8 + 7;  // 31
 
-    // --- Add+Attrib (N=39): same field offsets, different N ---
-    localparam ADDAP_MSB_REF    = (N_ADDAP-1-10)*8 + 7; // 231
-    localparam ADDAP_MSB_SIDE   = (N_ADDAP-1-18)*8 + 7; // 167
-    localparam ADDAP_MSB_SHARES = (N_ADDAP-1-19)*8 + 7; // 159
-    localparam ADDAP_MSB_STOCK  = (N_ADDAP-1-23)*8 + 7; // 127
-    localparam ADDAP_MSB_PRICE  = (N_ADDAP-1-31)*8 + 7; // 63
+    // --- Add+Attrib (N=39) ---
+    localparam ADDAP_MSB_REF    = (N_ADDAP-1-10)*8 + 7;
+    localparam ADDAP_MSB_SIDE   = (N_ADDAP-1-18)*8 + 7;
+    localparam ADDAP_MSB_SHARES = (N_ADDAP-1-19)*8 + 7;
+    localparam ADDAP_MSB_STOCK  = (N_ADDAP-1-23)*8 + 7;
+    localparam ADDAP_MSB_PRICE  = (N_ADDAP-1-31)*8 + 7;
 
     // --- Cancel (N=22) ---
-    localparam CXL_MSB_REF    = (N_CXL-1-10)*8 + 7; // 95
-    localparam CXL_MSB_SHARES = (N_CXL-1-18)*8 + 7; // 31
+    localparam CXL_MSB_REF    = (N_CXL-1-10)*8 + 7;
+    localparam CXL_MSB_SHARES = (N_CXL-1-18)*8 + 7;
 
     // --- Delete (N=18) ---
-    localparam DEL_MSB_REF    = (N_DEL-1-10)*8 + 7;  // 63
+    localparam DEL_MSB_REF    = (N_DEL-1-10)*8 + 7;
 
     // --- Replace (N=34) ---
-    localparam RPL_MSB_REF     = (N_RPL-1-10)*8 + 7; // 191
-    localparam RPL_MSB_NEW_REF = (N_RPL-1-18)*8 + 7; // 127
-    localparam RPL_MSB_SHARES  = (N_RPL-1-26)*8 + 7; // 63
-    localparam RPL_MSB_PRICE   = (N_RPL-1-30)*8 + 7; // 31
+    localparam RPL_MSB_REF     = (N_RPL-1-10)*8 + 7;
+    localparam RPL_MSB_NEW_REF = (N_RPL-1-18)*8 + 7;
+    localparam RPL_MSB_SHARES  = (N_RPL-1-26)*8 + 7;
+    localparam RPL_MSB_PRICE   = (N_RPL-1-30)*8 + 7;
 
     // --- Execute (N=30) ---
-    localparam EXE_MSB_REF    = (N_EXE-1-10)*8 + 7;  // 159
-    localparam EXE_MSB_SHARES = (N_EXE-1-18)*8 + 7;  // 95
+    localparam EXE_MSB_REF    = (N_EXE-1-10)*8 + 7;
+    localparam EXE_MSB_SHARES = (N_EXE-1-18)*8 + 7;
 
     // --- Execute+Price (N=35) ---
-    localparam EXEP_MSB_REF    = (N_EXEP-1-10)*8 + 7; // 199
-    localparam EXEP_MSB_SHARES = (N_EXEP-1-18)*8 + 7; // 135
-    localparam EXEP_MSB_PRICE  = (N_EXEP-1-31)*8 + 7; // 31
+    localparam EXEP_MSB_REF    = (N_EXEP-1-10)*8 + 7;
+    localparam EXEP_MSB_SHARES = (N_EXEP-1-18)*8 + 7;
+    localparam EXEP_MSB_PRICE  = (N_EXEP-1-31)*8 + 7;
 
     // ========================================================================
     // FSM States
@@ -145,7 +142,7 @@ module itch_parser #(
         S_GET_LEN_LO,
         S_MSG_TYPE,
         S_COLLECT,
-        S_EMIT
+        S_EMIT          // only used for body_len==0 edge case
     } state_t;
 
     // ========================================================================
@@ -162,6 +159,13 @@ module itch_parser #(
     logic               known_reg;
 
     // ========================================================================
+    // Combinational: shift_reg_next (what shift_reg WILL be after this cycle)
+    // Used to extract fields in the same cycle as the last COLLECT byte.
+    // ========================================================================
+    logic [SR_BITS-1:0] shift_reg_next;
+    assign shift_reg_next = {shift_reg[SR_BITS-9:0], data_in};
+
+    // ========================================================================
     // Combinational: message type decode (used in S_MSG_TYPE)
     // ========================================================================
     msg_op_t        op_decoded;
@@ -170,17 +174,18 @@ module itch_parser #(
 
     always_comb begin
         is_known_decoded = 1'b1;
-        case (data_in) //this will flag for diff letters but its ok since we only check it at S_MSG_TYPE
+        case (data_in)
             8'h41: begin op_decoded = OP_ADD_ORDER;    body_len_decoded = N_ADD[7:0];   end
             8'h46: begin op_decoded = OP_ADD_ORDER_AP; body_len_decoded = N_ADDAP[7:0]; end
             8'h58: begin op_decoded = OP_CANCEL;       body_len_decoded = N_CXL[7:0];   end
-            8'h44: begin op_decoded = OP_DELETE;        body_len_decoded = N_DEL[7:0];   end
-            8'h55: begin op_decoded = OP_REPLACE;       body_len_decoded = N_RPL[7:0];   end
-            8'h45: begin op_decoded = OP_EXECUTE;       body_len_decoded = N_EXE[7:0];   end
-            8'h43: begin op_decoded = OP_EXECUTE_P;     body_len_decoded = N_EXEP[7:0];  end
+            8'h44: begin op_decoded = OP_DELETE;       body_len_decoded = N_DEL[7:0];    end
+            8'h55: begin op_decoded = OP_REPLACE;      body_len_decoded = N_RPL[7:0];    end
+            8'h45: begin op_decoded = OP_EXECUTE;      body_len_decoded = N_EXE[7:0];    end
+            8'h43: begin op_decoded = OP_EXECUTE_P;    body_len_decoded = N_EXEP[7:0];   end
             default: begin
                 op_decoded       = OP_NOP;
-                body_len_decoded = msg_len_reg[7:0] - 8'd1; // skip entire body -- dont recognize the msg type
+                body_len_decoded = (msg_len_reg[15:0] <= 16'd1) ? 8'd0
+                                 : msg_len_reg[7:0] - 8'd1;
                 is_known_decoded = 1'b0;
             end
         endcase
@@ -226,10 +231,9 @@ module itch_parser #(
                     end
                 end
 
-                // Skip Session(10) + Seq(8) = 18 bytes. Byte 0 consumed in IDLE.
                 S_MOLD_SKIP: begin
                     if (data_valid) begin
-                        if (skip_cnt == MOLD_SKIP_BYTES[7:0] - 8'd1) // 18-1
+                        if (skip_cnt == MOLD_SKIP_BYTES[7:0] - 8'd1)
                             state <= S_MOLD_CNT_HI;
                         else
                             skip_cnt <= skip_cnt + 8'd1;
@@ -246,7 +250,7 @@ module itch_parser #(
                 S_MOLD_CNT_LO: begin
                     if (data_valid) begin
                         msg_count[7:0] <= data_in;
-                        if ({msg_count[15:8], data_in} == 16'd0) //if empty packet idle
+                        if ({msg_count[15:8], data_in} == 16'd0)
                             state <= S_IDLE;
                         else
                             state <= S_GET_LEN_HI;
@@ -269,109 +273,128 @@ module itch_parser #(
 
                 S_MSG_TYPE: begin
                     if (data_valid) begin
-                        msg_type_reg <= data_in; //ITCH Type Byte 
-                        op_reg       <= op_decoded; // What does this correspond to in our decoder
-                        known_reg    <= is_known_decoded; //does this correspond to supported message types
+                        msg_type_reg <= data_in;
+                        op_reg       <= op_decoded;
+                        known_reg    <= is_known_decoded;
                         if (body_len_decoded == 8'd0) begin
-                            state <= S_EMIT; //empty message nothing to collect
+                            state <= S_EMIT; // degenerate 1-byte msg
                         end else begin
-                            byte_cnt  <= body_len_decoded - 8'd1; //how many bytes remain after?
+                            byte_cnt  <= body_len_decoded - 8'd1;
                             shift_reg <= '0;
                             state     <= S_COLLECT;
                         end
                     end
                 end
 
-                // Left-shift: new byte at LSB, first byte migrates to MSB side.
+                // Left-shift: new byte at LSB.
+                // On last byte (byte_cnt==0): extract from shift_reg_next
+                // in the SAME cycle. No dead EMIT state.
                 S_COLLECT: begin
                     if (data_valid) begin
-                        shift_reg <= {shift_reg[SR_BITS-9:0], data_in}; //shift [311:0] left and add new data next
-                        if (byte_cnt == 8'd0)
-                            state <= S_EMIT;
-                        else
+                        shift_reg <= shift_reg_next;
+
+                        if (byte_cnt == 8'd0) begin
+                            // --- Inline emit ---
+                            msg_done     <= 1'b1;
+                            msg_op       <= op_reg;
+                            msg_valid_op <= known_reg;
+
+                            case (op_reg)
+                                OP_ADD_ORDER: begin
+                                    msg_order_id     <= shift_reg_next[ADD_MSB_REF    -: F_ORDER_REF*8];
+                                    msg_side         <= (shift_reg_next[ADD_MSB_SIDE  -: F_SIDE*8] != 8'h42);
+                                    msg_quantity     <= shift_reg_next[ADD_MSB_SHARES -: F_SHARES*8];
+                                    msg_stock        <= shift_reg_next[ADD_MSB_STOCK  -: F_STOCK*8];
+                                    msg_price        <= shift_reg_next[ADD_MSB_PRICE  -: F_PRICE*8];
+                                    msg_new_order_id <= '0;
+                                end
+
+                                OP_ADD_ORDER_AP: begin
+                                    msg_order_id     <= shift_reg_next[ADDAP_MSB_REF    -: F_ORDER_REF*8];
+                                    msg_side         <= (shift_reg_next[ADDAP_MSB_SIDE  -: F_SIDE*8] != 8'h42);
+                                    msg_quantity     <= shift_reg_next[ADDAP_MSB_SHARES -: F_SHARES*8];
+                                    msg_stock        <= shift_reg_next[ADDAP_MSB_STOCK  -: F_STOCK*8];
+                                    msg_price        <= shift_reg_next[ADDAP_MSB_PRICE  -: F_PRICE*8];
+                                    msg_new_order_id <= '0;
+                                end
+
+                                OP_CANCEL: begin
+                                    msg_order_id     <= shift_reg_next[CXL_MSB_REF    -: F_ORDER_REF*8];
+                                    msg_quantity     <= shift_reg_next[CXL_MSB_SHARES -: F_SHARES*8];
+                                    msg_new_order_id <= '0;
+                                    msg_side         <= 1'b0;
+                                    msg_stock        <= '0;
+                                    msg_price        <= '0;
+                                end
+
+                                OP_DELETE: begin
+                                    msg_order_id     <= shift_reg_next[DEL_MSB_REF -: F_ORDER_REF*8];
+                                    msg_new_order_id <= '0;
+                                    msg_side         <= 1'b0;
+                                    msg_quantity     <= '0;
+                                    msg_stock        <= '0;
+                                    msg_price        <= '0;
+                                end
+
+                                OP_REPLACE: begin
+                                    msg_order_id     <= shift_reg_next[RPL_MSB_REF     -: F_ORDER_REF*8];
+                                    msg_new_order_id <= shift_reg_next[RPL_MSB_NEW_REF -: F_NEW_REF*8];
+                                    msg_quantity     <= shift_reg_next[RPL_MSB_SHARES  -: F_SHARES*8];
+                                    msg_price        <= shift_reg_next[RPL_MSB_PRICE   -: F_PRICE*8];
+                                    msg_side         <= 1'b0;
+                                    msg_stock        <= '0;
+                                end
+
+                                OP_EXECUTE: begin
+                                    msg_order_id     <= shift_reg_next[EXE_MSB_REF    -: F_ORDER_REF*8];
+                                    msg_quantity     <= shift_reg_next[EXE_MSB_SHARES -: F_SHARES*8];
+                                    msg_new_order_id <= '0;
+                                    msg_side         <= 1'b0;
+                                    msg_stock        <= '0;
+                                    msg_price        <= '0;
+                                end
+
+                                OP_EXECUTE_P: begin
+                                    msg_order_id     <= shift_reg_next[EXEP_MSB_REF    -: F_ORDER_REF*8];
+                                    msg_quantity     <= shift_reg_next[EXEP_MSB_SHARES -: F_SHARES*8];
+                                    msg_price        <= shift_reg_next[EXEP_MSB_PRICE  -: F_PRICE*8];
+                                    msg_new_order_id <= '0;
+                                    msg_side         <= 1'b0;
+                                    msg_stock        <= '0;
+                                end
+
+                                default: begin
+                                    msg_order_id     <= '0;
+                                    msg_new_order_id <= '0;
+                                    msg_side         <= 1'b0;
+                                    msg_quantity     <= '0;
+                                    msg_stock        <= '0;
+                                    msg_price        <= '0;
+                                end
+                            endcase
+
+                            msg_count <= msg_count - 16'd1;
+                            if (msg_count > 16'd1)
+                                state <= S_GET_LEN_HI;
+                            else
+                                state <= S_IDLE;
+                        end else begin
                             byte_cnt <= byte_cnt - 8'd1;
+                        end
                     end
                 end
 
-                // Extract fields, pulse msg_done, loop or idle.
+                // S_EMIT: only reached for body_len==0 edge case (1-byte message)
                 S_EMIT: begin
-                    msg_done     <= 1'b1;
-                    msg_op       <= op_reg;
-                    msg_valid_op <= known_reg;
-
-                    case (op_reg)
-                        OP_ADD_ORDER: begin
-                            msg_order_id <= shift_reg[ADD_MSB_REF    -: F_ORDER_REF*8];
-                            msg_new_order_id <= '0;
-                            msg_side     <= (shift_reg[ADD_MSB_SIDE  -: F_SIDE*8] != 8'h42);
-                            msg_quantity <= shift_reg[ADD_MSB_SHARES -: F_SHARES*8];
-                            msg_stock    <= shift_reg[ADD_MSB_STOCK  -: F_STOCK*8];
-                            msg_price    <= shift_reg[ADD_MSB_PRICE  -: F_PRICE*8];
-                        end
-
-                        OP_ADD_ORDER_AP: begin
-                            msg_order_id <= shift_reg[ADDAP_MSB_REF    -: F_ORDER_REF*8];
-                            msg_new_order_id <= '0;
-                            msg_side     <= (shift_reg[ADDAP_MSB_SIDE  -: F_SIDE*8] != 8'h42);
-                            msg_quantity <= shift_reg[ADDAP_MSB_SHARES -: F_SHARES*8];
-                            msg_stock    <= shift_reg[ADDAP_MSB_STOCK  -: F_STOCK*8];
-                            msg_price    <= shift_reg[ADDAP_MSB_PRICE  -: F_PRICE*8];
-                        end
-
-                        OP_CANCEL: begin
-                            msg_order_id <= shift_reg[CXL_MSB_REF    -: F_ORDER_REF*8];
-                            msg_new_order_id <= '0;
-                            msg_quantity <= shift_reg[CXL_MSB_SHARES -: F_SHARES*8];
-                            msg_side     <= 1'b0;
-                            msg_stock    <= '0;
-                            msg_price    <= '0;
-                        end
-
-                        OP_DELETE: begin
-                            msg_order_id <= shift_reg[DEL_MSB_REF -: F_ORDER_REF*8];
-                            msg_new_order_id <= '0;
-                            msg_side     <= 1'b0;
-                            msg_quantity <= '0;
-                            msg_stock    <= '0;
-                            msg_price    <= '0;
-                        end
-
-                        OP_REPLACE: begin
-                            msg_order_id     <= shift_reg[RPL_MSB_REF     -: F_ORDER_REF*8];
-                            msg_new_order_id <= shift_reg[RPL_MSB_NEW_REF -: F_NEW_REF*8];
-                            msg_quantity     <= shift_reg[RPL_MSB_SHARES  -: F_SHARES*8];
-                            msg_price        <= shift_reg[RPL_MSB_PRICE   -: F_PRICE*8];
-                            msg_side         <= 1'b0;
-                            msg_stock        <= '0;
-                        end
-
-                        OP_EXECUTE: begin
-                            msg_order_id <= shift_reg[EXE_MSB_REF    -: F_ORDER_REF*8];
-                            msg_new_order_id <= '0;
-                            msg_quantity <= shift_reg[EXE_MSB_SHARES -: F_SHARES*8];
-                            msg_side     <= 1'b0;
-                            msg_stock    <= '0;
-                            msg_price    <= '0;
-                        end
-
-                        OP_EXECUTE_P: begin
-                            msg_order_id <= shift_reg[EXEP_MSB_REF    -: F_ORDER_REF*8];
-                            msg_new_order_id <= '0;
-                            msg_quantity <= shift_reg[EXEP_MSB_SHARES -: F_SHARES*8];
-                            msg_price    <= shift_reg[EXEP_MSB_PRICE  -: F_PRICE*8];
-                            msg_side     <= 1'b0;
-                            msg_stock    <= '0;
-                        end
-
-                        default: begin // OP_NOP
-                            msg_order_id <= '0;
-                            msg_new_order_id <= '0;
-                            msg_side     <= 1'b0;
-                            msg_quantity <= '0;
-                            msg_stock    <= '0;
-                            msg_price    <= '0;
-                        end
-                    endcase
+                    msg_done         <= 1'b1;
+                    msg_op           <= op_reg;
+                    msg_valid_op     <= known_reg;
+                    msg_order_id     <= '0;
+                    msg_new_order_id <= '0;
+                    msg_side         <= 1'b0;
+                    msg_quantity     <= '0;
+                    msg_stock        <= '0;
+                    msg_price        <= '0;
 
                     msg_count <= msg_count - 16'd1;
                     if (msg_count > 16'd1)
@@ -384,13 +407,15 @@ module itch_parser #(
 
             endcase
 
-            // Safety: pkt_eop mid-parse → abort to IDLE
-if (data_valid && pkt_eop && state != S_EMIT && state != S_IDLE) begin
-    if (!(state == S_COLLECT && byte_cnt == 8'd0)) begin
-        state    <= S_IDLE;
-        msg_done <= 1'b0;
-    end
-end
+            // Safety: pkt_eop mid-parse → abort to IDLE.
+            // Do NOT abort if COLLECT just finished (byte_cnt==0) — that's a
+            // valid final-message completion, not a corrupt packet.
+            if (data_valid && pkt_eop && state != S_EMIT && state != S_IDLE) begin
+                if (!(state == S_COLLECT && byte_cnt == 8'd0)) begin
+                    state    <= S_IDLE;
+                    msg_done <= 1'b0;
+                end
+            end
         end
     end
 
